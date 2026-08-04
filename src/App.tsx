@@ -16,7 +16,7 @@ import { LogbookService } from './services/LogbookService';
 import { dxccService } from './services/DxccService';
 import { externalStream } from './services/ExternalStreamService';
 import { pskReporter, PSKReporterService } from './services/PSKReporterService';
-import { extractTransmitterCallsign } from './services/pskReporterSpot';
+import { extractTransmitterCallsign, isValidCallsign } from './services/pskReporterSpot';
 
 export interface FT8DecodedMessage {
   time: string;
@@ -2312,7 +2312,21 @@ export default function App() {
             <div className="space-y-4">
               <div className="flex flex-col gap-1">
                 <label className="text-[10px] uppercase tracking-widest text-text-muted">My Callsign</label>
-                <input type="text" value={myCall} onChange={e => setMyCall(e.target.value.toUpperCase())} className="bg-app border border-border-input rounded px-3 py-2 text-sm font-mono w-full focus:outline-none focus:border-[#4caf50] text-text-main uppercase" />
+                <input
+                  type="text"
+                  value={myCall}
+                  onChange={e => setMyCall(e.target.value.toUpperCase())}
+                  className={`bg-app border rounded px-3 py-2 text-sm font-mono w-full focus:outline-none text-text-main uppercase ${
+                    myCall.trim() !== '' && !isValidCallsign(myCall.trim())
+                      ? 'border-red-500 focus:border-red-500'
+                      : 'border-border-input focus:border-[#4caf50]'
+                  }`}
+                />
+                {myCall.trim() !== '' && !isValidCallsign(myCall.trim()) && (
+                  <span className="text-[10px] text-red-500">
+                    This doesn't look like a valid callsign — TX and logging may not work correctly.
+                  </span>
+                )}
               </div>
               <div className="flex flex-col gap-1">
                 <label className="text-[10px] uppercase tracking-widest text-text-muted">My Grid Locator</label>
