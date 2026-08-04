@@ -37,6 +37,7 @@ export class CloudLogService {
     processField("rst_rcvd", qso.rst_rcvd);
     processField("rst_sent", qso.rst_sent);
     processField("gridsquare", qso.gridsquare);
+    if (qso.tx_pwr) processField("tx_pwr", qso.tx_pwr);
 
     row += "<eor>";
     return row;

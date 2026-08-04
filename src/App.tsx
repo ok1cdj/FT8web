@@ -253,6 +253,10 @@ export default function App() {
       const saved = localStorage.getItem('ft8_maxRetries');
       return saved ? Number(saved) : 4;
   });
+  const [txPower, setTxPower] = useState<number>(() => {
+      const saved = localStorage.getItem('ft8_txPower');
+      return saved ? Number(saved) : 5;
+  });
   const [finalMessageMode, setFinalMessageMode] = useState<'RR73'|'RRR'>(() => {
       return (localStorage.getItem('ft8_finalMessageMode') as 'RR73'|'RRR') || 'RR73';
   });
@@ -495,6 +499,7 @@ export default function App() {
       localStorage.setItem('ft8_txFreq', txFreq.toString());
       localStorage.setItem('ft8_decodeDepth', decodeDepth.toString());
       localStorage.setItem('ft8_maxRetries', maxRetries.toString());
+      localStorage.setItem('ft8_txPower', txPower.toString());
       localStorage.setItem('ft8_finalMessageMode', finalMessageMode);
       localStorage.setItem('ft8_catMode', catMode);
       localStorage.setItem('ft8_catBaudRate', catBaudRate.toString());
@@ -509,7 +514,7 @@ export default function App() {
       localStorage.setItem('ft8_wavelogStationProfileId', wavelogStationProfileId);
       localStorage.setItem('ft8_skipTx1Grid', String(skipTx1Grid));
       localStorage.setItem('ft8_dxccIgnoreMode', String(dxccIgnoreMode));
-  }, [myCall, myGrid, txFreq, decodeDepth, maxRetries, finalMessageMode, catMode, catBaudRate, icomAddress, civWsUrl, cp2105Channel, maxLogEntries, wavelogEnabled, autoUploadCloudlog, wavelogUrl, wavelogApiKey, wavelogStationProfileId, skipTx1Grid, dxccIgnoreMode]);
+  }, [myCall, myGrid, txFreq, decodeDepth, maxRetries, txPower, finalMessageMode, catMode, catBaudRate, icomAddress, civWsUrl, cp2105Channel, maxLogEntries, wavelogEnabled, autoUploadCloudlog, wavelogUrl, wavelogApiKey, wavelogStationProfileId, skipTx1Grid, dxccIgnoreMode]);
 
   // UI State
   const [showSettings, setShowSettings] = useState(false);
@@ -842,6 +847,7 @@ export default function App() {
 
   const wavelogEnabledRef = useRef<boolean>(wavelogEnabled);
   const autoUploadCloudlogRef = useRef<boolean>(autoUploadCloudlog);
+  const txPowerRef = useRef<number>(txPower);
   const wavelogUrlRef = useRef<string>(wavelogUrl);
   const wavelogApiKeyRef = useRef<string>(wavelogApiKey);
   const wavelogStationProfileIdRef = useRef<string>(wavelogStationProfileId);
@@ -853,6 +859,10 @@ export default function App() {
   useEffect(() => {
     autoUploadCloudlogRef.current = autoUploadCloudlog;
   }, [autoUploadCloudlog]);
+
+  useEffect(() => {
+    txPowerRef.current = txPower;
+  }, [txPower]);
 
   useEffect(() => {
     wavelogUrlRef.current = wavelogUrl;
@@ -1501,6 +1511,7 @@ export default function App() {
                 timestamp: now.getTime(),
                 synced: false,
                 dxcc: dxccEntity?.adifCode,
+                tx_pwr: txPowerRef.current || undefined,
             };
 
             externalStream.sendQsoLogged({
@@ -2351,9 +2362,20 @@ export default function App() {
                   type="number" 
                   min="0"
                   max="10"
-                  value={maxRetries} 
-                  onChange={e => setMaxRetries(Number(e.target.value))} 
-                  className="bg-app border border-border-input rounded px-3 py-2 text-sm font-mono w-full focus:outline-none focus:border-[#4caf50] text-text-main" 
+                  value={maxRetries}
+                  onChange={e => setMaxRetries(Number(e.target.value))}
+                  className="bg-app border border-border-input rounded px-3 py-2 text-sm font-mono w-full focus:outline-none focus:border-[#4caf50] text-text-main"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-[10px] uppercase tracking-widest text-text-muted">TX Power (W)</label>
+                <input
+                  type="number"
+                  min="0"
+                  value={txPower}
+                  onChange={e => setTxPower(Number(e.target.value))}
+                  className="bg-app border border-border-input rounded px-3 py-2 text-sm font-mono w-full focus:outline-none focus:border-[#4caf50] text-text-main"
                 />
               </div>
 

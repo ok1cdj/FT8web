@@ -13,6 +13,7 @@ export interface QSO {
     timestamp: number;
     synced?: boolean;
     dxcc?: number;
+    tx_pwr?: number;
 }
 
 export class LogBook {
@@ -125,6 +126,7 @@ export class LogBook {
             processField("rst_rcvd", qso.rst_rcvd);
             processField("gridsquare", qso.gridsquare);
             if (qso.dxcc) processField("dxcc", qso.dxcc);
+            if (qso.tx_pwr) processField("tx_pwr", qso.tx_pwr);
 
             row += "<eor>\n";
             adif += row;
