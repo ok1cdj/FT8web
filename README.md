@@ -12,6 +12,7 @@ A production-ready Amateur Radio FT8/FT4 client running entirely in the browser 
 - **FT8 & FT4 Modes:** Switch between FT8 (15s T/R cycles) and FT4 (7.5s T/R cycles) with a single button. Band dial frequencies, timing windows, decode triggers, and TX encoding all switch automatically. Mode is persisted across sessions.
 - **In-Browser Decoding/Encoding:** Uses a Web Worker to decode FT8/FT4 audio streams in the background without blocking the UI.
 - **Automated QSO State Machine:** Incorporates a robust Finite State Machine (FSM) to automatically manage the flow of your digital contacts (CQ, Grid, SNR Report, 73) and handle DX pile-up caller distance priority sorting.
+- **Compound / Non-Standard Callsign Support:** Full support for compound and portable callsigns such as `DL/OK1CDJ`, `PJ4/K1ABC`, or `OK1CDJ/P` — calling CQ, answering, and the complete signal-report exchange all work end to end. Uses the FT8 hashed-callsign mechanism: the full call is broadcast where it seeds the hash on receivers (in your `CQ`, or as the first message in full when you answer another station), after which report and grid frames carry the compact `<hash>` so the QSO completes exactly like a standard contact. Learned callsign hashes are persisted across sessions so incoming references resolve immediately.
 - **Web Serial & WebUSB CAT Control:** Direct browser-to-radio communication. Uses the native Web Serial API on PC/desktop systems (with filters fully bypassed to let you select any connected hardware serial port) and a custom, optimized `WebUSB` fallback driver with pre-coded host chip filtering on Android (bypassing broken Android serial implementations). Supports low-level control transfers for major USB host chips (Silicon Labs CP210x including CP2105 dual-port, Qinheng CH34x, FTDI, and Prolific PL2303) over USB OTG.
 - **Old Yaesu Binary CAT Protocol:** Native support for classic Yaesu transceivers (FT-817, FT-857, FT-897) using the 5-byte binary command set with BCD-encoded frequencies at 4800 baud.
 - **CP2105 Dual-Port Support (Android):** On Android, the CP2105 USB-serial bridge exposes two independent UART interfaces. A channel selector lets you choose which port (Enhanced or Standard) is used for CAT, without needing a second device picker.
@@ -22,8 +23,10 @@ A production-ready Amateur Radio FT8/FT4 client running entirely in the browser 
 - **Live Waterfall:** Web Audio API AnalyserNode rendering a high-contrast waterfall focused tightly on the SSB filter bandwidth (0 Hz - 3000 Hz).
 - **Audio Output Device Selection:** Choose a specific audio output device for TX (headphones, USB audio, etc.) independently from the system default. Requires Chrome on desktop.
 - **Wavelog & Cloudlog API Logging:** Secure, real-time logging to cloud systems (Wavelog / Cloudlog) with a built-in proxy bypass to protect secret API keys, real-time status reporting, manual single-entry sync buttons, and batch sync commands.
+- **PSKReporter Spotting:** Optionally upload your decodes to [PSKReporter](https://pskreporter.info/) so your reception reports appear on the reverse-beacon propagation maps. Off by default; enable it in Settings.
 - **External Data Stream:** Optionally pushes decodes, rig status, and logged QSOs as JSON over a local WebSocket so companion apps (GridTracker, JTAlert, loggers, propagation tools) can consume FT8web data the same way they consume the WSJT-X UDP protocol. Off by default; one-way; fire-and-forget with auto-reconnect.
 - **Mobile Testing & iOS/Android Support:** Built with strict user-interaction requirements for audio contexts to support iOS Safari. Embedded Eruda developer console accessible via `?debug=true` for advanced on-device DSP/CAT protocol debugging.
+- **"What's New" Dialog:** A concise release-notes dialog opens automatically once after an update, summarizing the new features and bug fixes in the current build.
 
 ## Testing with a Real Radio (Hardware Setup)
 
@@ -121,16 +124,7 @@ Full field-by-field documentation of all three message types is in
 - **DSP Engine:** `@e04/ft8ts` (Running in a dedicated Web Worker `ft8-worker.ts`)
 - **Audio Pipeline:** `AudioWorkletNode` (`AudioWorkletBlob.ts`) for raw sample accumulation (avoiding main thread drops).
 
-## 🗺️ Roadmap / Upcoming Features
-
-- [x] FT4 Mode support (7.5s T/R cycles via `@e04/ft8ts` mode switching)
-- [x] DXCC entity lookup and N/W status indicators per band and mode
-- [x] DXCC check: ignore mode (band-only)
-- [x] Logbook: QSO count display
-- [x] Settings: disable automatic upload to Cloudlog/Wavelog
-- [x] FSM: skip TX1 (grid) when answering a CQ station
-
-### Tested Radios
+## Tested Radios
 
 | Radio | PC | Android |
 | :--- | :---: | :---: |
