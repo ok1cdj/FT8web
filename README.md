@@ -59,11 +59,20 @@ To use this application with a real transceiver, follow these steps:
 
 ## Running the Automated Test Suite
 
-We have included a standalone HTML-based Mock Test Suite to verify the core Logic and State Machine.
-To run the tests:
-1. Navgiate to the [`/fsm_test_runner.html`](/fsm_test_runner.html) route in your browser (e.g. `http://localhost:3000/fsm_test_runner.html` or the equivalent preview URL).
-2. The browser will automatically run the validation suites, including Success Paths, Timeout handling, and caller distance calculations via the Haversine formula.
-3. Review the on-screen logs for green `PASS` and red `FAIL` assertions.
+The core logic and QSO state machine are covered by a [Vitest](https://vitest.dev/) suite.
+
+```bash
+npm test          # run the whole suite once
+npm run test:watch  # re-run on change during development
+npm run lint      # type-check with tsc --noEmit
+```
+
+The suites live alongside the source in `src/**/*.test.ts` and cover:
+
+- **`FT8FSM.test.ts`** — QSO state-machine behaviour (CQ, grid/report exchange, closing sequence, timeouts) including compound-callsign handling.
+- **`FT8FSM.combinations.test.ts`** — a matrix of standard × compound callsigns in both roles, driving two FSMs against each other and asserting every transmitted string packs as a real FT8 frame (verified with an encode → decode round-trip through `@e04/ft8ts`).
+- **`FT8FSM.realqso.test.ts`** — full QSOs over a simulated real channel where each transmission is encoded and decoded through the receiver's own hash-callbook (which learns callsigns over time), so unresolved `<...>` references surface exactly as they would on the air.
+- **`services/pskReporterSpot.test.ts`** — parsing of decodes into reportable PSKReporter spots.
 
 ## Wavelog & Cloudlog Integration
 
