@@ -55,8 +55,8 @@ NB page → FT8web
 | type | fields | meaning |
 |---|---|---|
 | `hello-ack` | `page: "nb"`, `ver`, `band` (`"qo"`, `"13"`, `"6"`), `rxFs` (12000) | handshake answer |
-| `status` | `dialHz`, `band`, `rx` (bool: audio flowing), `tx` (bool: a transmitter connected), `txBusy` | every 1 s and on change |
-| `rx` | `pcm` Float32Array (mono, `rxFs`), `t0` (epoch ms of its first sample) | USB audio of the receiver, dial at 0 Hz audio, about every 100 ms |
+| `status` | `dialHz`, `band`, `rx` (bool: audio flowing), `tx` (bool: a transmitter connected), `txBusy`, `rxLatencyMs` (air to message, diagnostics) | every 1 s and on change |
+| `rx` | `pcm` Float32Array (mono, `rxFs`), `t0` (epoch ms its first sample was on the air, USB / bridge / page delay already removed) | USB audio of the receiver, dial at 0 Hz audio, about every 100 ms |
 | `tx-done` | `id` (of the `tx` it answers), `ok`, `why` (when not ok), `lateMs` | the transmission ended (all sent, stopped, or refused: e.g. outside the transponder, on a beacon slot, no callsign set in the page) |
 | `error` | `why` | anything else worth showing |
 
@@ -82,7 +82,9 @@ takes ~0.3 s), drops the samples that are already late and reports `lateMs`. FT8
 3. **RX audio from the page** — in `toggleAudio` (~l. 1284), for `nb-page` no `getUserMedia`: a new **feeder worklet** in
    `src/AudioWorkletBlob.ts` (a ring buffer filled through its `port`, played into the graph) replaces the
    `MediaStreamAudioSourceNode`; the analyser (waterfall) and `capture-processor` (decoding) stay as they are. The context is
-   already 12 kHz = `rxFs`. Optionally correct DT by the `t0` latency (~0.1–0.2 s).
+   already 12 kHz = `rxFs`. The feeder only feeds the waterfall: decoding takes the `rx` chunks placed by `t0`
+   (`src/rxSlots.ts`, sample i at t0 + i / fs) and decodes a slot once its window (13 s FT8, 6 s FT4) has arrived,
+   not by the PC clock, so DT is the on-air DT and late audio does not cut the end of a signal.
 4. **TX** — in `startTx` (~l. 937): when `catRef.current.transmit` exists, `encodeFT8/FT4(message, { sampleRate: 50000,
    baseFrequency: audioFreq })` and `transmit()` instead of the `AudioBufferSourceNode`; `setIsTransmitting(false)` when it
    settles (log `why` on failure). `stopTx` already calls `setTx(false)`.

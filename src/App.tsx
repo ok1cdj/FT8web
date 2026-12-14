@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Activity, Settings, X, HelpCircle } from 'lucide-react';
 import { getCaptureWorkletUrl, getFeederWorkletUrl } from './AudioWorkletBlob';
-import { encodeFT8, encodeFT4 } from '@e04/ft8ts';
+import { encodeTxAudio, NB_TX_SAMPLE_RATE, NB_TX_LEAD_MS } from './txAudio';
+import { RxSlotAssembler } from './rxSlots';
 import CatManager, { openNbPage } from './CatManager.js';
 import { UniversalSerialPort, WebSocketSerialPort } from './UniversalSerialPort';
 import FT8FSM, { QueuedCaller } from './FT8FSM';
@@ -32,9 +33,6 @@ export interface FT8DecodedMessage {
   isEcho?: boolean; // own transmission decoded back (full duplex, QO-100)
   dt?: number;
 }
-
-// NB page bridge: TX audio goes to the ESP32-C3 at its own sample rate.
-const NB_TX_SAMPLE_RATE = 50000;
 
 // --- Compound-callsign hash persistence ------------------------------------
 // The decode worker's HashCallBook resolves hashed (non-standard) callsigns, but
@@ -616,9 +614,15 @@ export default function App() {
         throw new Error('superseded');
       }
       if (cat.onRxAudio) {
-        cat.onRxAudio((pcm: Float32Array, _t0: number, fs: number) => {
+        nbSlotsRef.current.reset();
+        cat.onRxAudio((pcm: Float32Array, t0: number, fs: number) => {
           // A buffer already transferred elsewhere is detached (length 0): nothing to play.
           if (pcm.buffer.byteLength === 0) return;
+          // Decode slots are built from the on-air time t0 (copied before the transfer below).
+          if (audioActiveRef.current) {
+            const ft4 = modeRef.current === 'FT4';
+            nbSlotsRef.current.push(pcm, t0, fs, ft4 ? 7500 : 15000, ft4 ? 6000 : 13000);
+          }
           rxFeederRef.current?.port.postMessage({ pcm, fs }, [pcm.buffer]);
         });
       }
@@ -816,7 +820,8 @@ export default function App() {
       }
       
       const freq = await cat.getFrequency();
-      setCatTestResult(`Success! Freq: ${freq} Hz`);
+      const rxLatency = cat.getRxLatencyMs?.();
+      setCatTestResult(`Success! Freq: ${freq} Hz` + (rxLatency != null ? `, RX latency ${Math.round(rxLatency)} ms` : ''));
       if (freq > 0) setVfoFreq(freq);
     } catch (e: any) {
       console.error("CAT Test error:", e);
@@ -972,7 +977,8 @@ export default function App() {
   // clears isTransmitting when it still belongs to the latest one (stopTx bumps it).
   const txSeqRef = useRef(0);
 
-  const startTx = useCallback(async (message: string) => {
+  /** @param slotStartMs epoch ms of the slot the message belongs to */
+  const startTx = useCallback(async (message: string, slotStartMs: number) => {
     setIsTransmitting(true);
     
     // Add to QSO Log (only if not handled automatically by FSM)
@@ -1007,13 +1013,10 @@ export default function App() {
     // NB page: the driver carries the audio to the transmitter itself.
     const cat = catRef.current;
     if (cat && cat.transmit && catMode !== 'manual') {
-        const periodMs = modeRef.current === 'FT4' ? 7500 : 15000;
-        const startAt = Math.floor(Date.now() / periodMs) * periodMs; // called at the slot start
+        const startAt = slotStartMs;
         const seq = ++txSeqRef.current;
         try {
-            const pcm = modeRef.current === 'FT4'
-              ? encodeFT4(message, { sampleRate: NB_TX_SAMPLE_RATE, baseFrequency: audioFreq })
-              : encodeFT8(message, { sampleRate: NB_TX_SAMPLE_RATE, baseFrequency: audioFreq });
+            const pcm = encodeTxAudio(modeRef.current, message, NB_TX_SAMPLE_RATE, audioFreq);
             cat.transmit(pcm, NB_TX_SAMPLE_RATE, { startAt, audioFreq })
               .then(({ lateMs }: { lateMs: number }) => {
                   if (lateMs) console.log(`[NB TX] Transmission started ${lateMs} ms late`);
@@ -1046,9 +1049,7 @@ export default function App() {
         }
         
         try {
-            const audioData = modeRef.current === 'FT4'
-              ? encodeFT4(message, { sampleRate: ctx.sampleRate, baseFrequency: audioFreq })
-              : encodeFT8(message, { sampleRate: ctx.sampleRate, baseFrequency: audioFreq });
+            const audioData = encodeTxAudio(modeRef.current, message, ctx.sampleRate, audioFreq);
             
             const audioBuffer = ctx.createBuffer(1, audioData.length, ctx.sampleRate);
             audioBuffer.copyToChannel(audioData, 0);
@@ -1119,6 +1120,22 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rxBufferRef = useRef<Float32Array>(new Float32Array(0));
   const workerRef = useRef<Worker | null>(null);
+  const audioActiveRef = useRef(audioActive);
+  useEffect(() => { audioActiveRef.current = audioActive; }, [audioActive]);
+  const decodeDepthRef = useRef(decodeDepth);
+  useEffect(() => { decodeDepthRef.current = decodeDepth; }, [decodeDepth]);
+  // NB page: RX audio is decoded by on-air time (t0), not by the PC clock at delivery.
+  const nbSlotsRef = useRef(new RxSlotAssembler((audioData, sampleRate, slotStartMs) => {
+    if (catModeRef.current !== 'nb-page') return;
+    workerRef.current?.postMessage({
+      audioData,
+      sampleRate,
+      nowString: new Date(slotStartMs).toISOString().substring(11, 19).replace(/:/g, ''),
+      slotStartMs,
+      decodeDepth: decodeDepthRef.current,
+      mode: modeRef.current,
+    });
+  }));
   const lastDrawTimeRef = useRef<number>(0);
   const waterfallRowsRef = useRef<number>(0);
   const pendingMarkersRef = useRef<{ atRow: number; label: string }[]>([]);
@@ -1166,9 +1183,8 @@ export default function App() {
         }
         
         const payload = (e.data.payload || []).map((msg: FT8DecodedMessage) => ({ ...msg }));
-        const _now = new Date();
-        const _totalSec = _now.getUTCSeconds() + _now.getUTCMilliseconds() / 1000;
-        const decPeriodIndex = Math.floor(_totalSec / (modeRef.current === 'FT4' ? 7.5 : 15)) % 2;
+        // Parity of the slot the audio came from: a late result (NB page: RX latency) may land in the next one.
+        const decPeriodIndex = Math.round(e.data.slotStartMs / (e.data.mode === 'FT4' ? 7500 : 15000)) % 2;
         payload.forEach((msg: FT8DecodedMessage) => { msg.periodIndex = decPeriodIndex; });
 
         // Own transmission heard back (full duplex, QO-100): shown in the RX list only,
@@ -1711,6 +1727,7 @@ export default function App() {
     let animationFrameId: number;
     let periodState = {
        lastPeriod: -1,
+       lastTxPeriod: -1,
        decodedThisPeriod: false,
     };
     
@@ -1728,6 +1745,11 @@ export default function App() {
       const currentPeriod = Math.floor(totalSeconds / PERIOD);
       const secondsInWindow = totalSeconds % PERIOD;
 
+      // The NB page holds a transmission until its startAt, so the slot's message is
+      // chosen and sent NB_TX_LEAD_MS ahead; other drivers start TX at the boundary.
+      const txLead = catModeRef.current === 'nb-page' ? NB_TX_LEAD_MS / 1000 : 0;
+      const txSlot = Math.floor(((totalSeconds + txLead) % 60) / PERIOD);
+
       setWindowProgress((secondsInWindow / PERIOD) * 100);
       setUtcTime(now.toISOString().substring(11, 19));
 
@@ -1742,19 +1764,6 @@ export default function App() {
           label: now.toISOString().substring(11, 19) + ' UTC',
         });
 
-        // Drive FSM at slot transition
-        if (autoSequence && fsmRef.current) {
-          fsmRef.current.onPeriodStart(currentPeriod);
-        }
-
-        // Start TX exactly at period start if queued and matches selected period
-        if (queuedTxMessageRef.current && txEnabled && currentPeriod % 2 === txPeriodRef.current) {
-            const message = queuedTxMessageRef.current;
-            queuedTxMessageRef.current = null;
-            setIsTxQueued(false);
-            startTx(message);
-        }
-
         // Clear RX buffer for the new recording period
         rxBufferRef.current = new Float32Array(0);
       } else if (currentPeriod !== periodState.lastPeriod) {
@@ -1762,8 +1771,29 @@ export default function App() {
         periodState.lastPeriod = currentPeriod;
       }
 
-      // Decode trigger
-      if (secondsInWindow >= RECORD_AT && !periodState.decodedThisPeriod) {
+      // TX slot transition (txLead early for the NB page)
+      if (txSlot !== periodState.lastTxPeriod && periodState.lastTxPeriod !== -1) {
+        periodState.lastTxPeriod = txSlot;
+
+        // Drive FSM at slot transition
+        if (autoSequence && fsmRef.current) {
+          fsmRef.current.onPeriodStart(txSlot);
+        }
+
+        // Start TX at period start if queued and matches selected period
+        if (queuedTxMessageRef.current && txEnabled && txSlot % 2 === txPeriodRef.current) {
+            const message = queuedTxMessageRef.current;
+            queuedTxMessageRef.current = null;
+            setIsTxQueued(false);
+            const periodMs = PERIOD * 1000;
+            startTx(message, Math.round((now.getTime() + txLead * 1000) / periodMs) * periodMs);
+        }
+      } else if (txSlot !== periodState.lastTxPeriod) {
+        periodState.lastTxPeriod = txSlot;
+      }
+
+      // Decode trigger (the NB page's audio is decoded by its own timestamps: nbSlotsRef)
+      if (secondsInWindow >= RECORD_AT && !periodState.decodedThisPeriod && catModeRef.current !== 'nb-page') {
         periodState.decodedThisPeriod = true;
         const audioData = rxBufferRef.current;
 
@@ -1780,6 +1810,7 @@ export default function App() {
                     audioData,
                     sampleRate: audioCtxRef.current.sampleRate,
                     nowString,
+                    slotStartMs: periodStart.getTime(),
                     decodeDepth,
                     mode: modeRef.current
                 });
@@ -1797,7 +1828,7 @@ export default function App() {
     return () => {
         cancelAnimationFrame(animationFrameId);
     };
-  }, [audioActive, drawWaterfall, decodeDepth, txEnabled, txFreq, selectedOutputDeviceId, autoSequence]);
+  }, [audioActive, drawWaterfall, decodeDepth, txEnabled, txFreq, selectedOutputDeviceId, autoSequence, startTx]);
 
   const handleWaterfallClick = (e: React.MouseEvent<HTMLElement, MouseEvent>) => {
     if (!canvasRef.current) return;

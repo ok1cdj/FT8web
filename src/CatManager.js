@@ -1483,6 +1483,12 @@ export class NbPageDriver {
     return this.status.dialHz || 0;
   }
 
+  /** @returns {number|null} the page's RX latency (air to message), from the last status */
+  getRxLatencyMs() {
+    if (!this.status || Date.now() - this.statusAt > NB_STATUS_STALE_MS) return null;
+    return typeof this.status.rxLatencyMs === 'number' ? this.status.rxLatencyMs : null;
+  }
+
   async setTx(isTxActive, userAudioFreq = 1500) {
     if (isTxActive) return userAudioFreq;
     if (this.peer) this.send({ type: 'stop' });
@@ -1590,6 +1596,9 @@ export default class CatManager {
     }
     if (typeof this.driver.onRxAudio === 'function') {
       this.onRxAudio = (cb) => this.driver.onRxAudio(cb);
+    }
+    if (typeof this.driver.getRxLatencyMs === 'function') {
+      this.getRxLatencyMs = () => this.driver.getRxLatencyMs();
     }
   }
 

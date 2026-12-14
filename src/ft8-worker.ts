@@ -16,7 +16,7 @@ self.onmessage = (e: MessageEvent) => {
     return;
   }
 
-  const { audioData, sampleRate, nowString, decodeDepth = 2, mode = 'FT8' } = e.data;
+  const { audioData, sampleRate, nowString, slotStartMs, decodeDepth = 2, mode = 'FT8' } = e.data;
 
   try {
     const startTime = performance.now();
@@ -39,9 +39,9 @@ self.onmessage = (e: MessageEvent) => {
             dt: Math.round(r.dt * 10) / 10,
             message: r.msg
         }));
-        self.postMessage({ type: 'DECODED', payload: formatted, durationMs, count: results.length });
+        self.postMessage({ type: 'DECODED', payload: formatted, durationMs, count: results.length, slotStartMs, mode });
     } else {
-        self.postMessage({ type: 'DECODED', payload: [], durationMs, count: 0 });
+        self.postMessage({ type: 'DECODED', payload: [], durationMs, count: 0, slotStartMs, mode });
     }
   } catch (err: any) {
     self.postMessage({ type: 'ERROR', error: err.message || 'Unknown processing error' });
