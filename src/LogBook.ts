@@ -21,6 +21,16 @@ export interface QSO {
     freq_rx?: number;
 }
 
+/**
+ * ADIF MODE / SUBMODE for a stored QSO. FT4 is not an ADIF mode of its own:
+ * it is MODE MFSK with SUBMODE FT4 (FT8 is a mode).
+ */
+export function adifMode(qso: Pick<QSO, 'mode' | 'submode'>): { mode: string; submode: string } {
+    const mode = (qso.mode || 'FT8').toUpperCase();
+    if (mode === 'FT4') return { mode: 'MFSK', submode: 'FT4' };
+    return { mode, submode: qso.submode || '' };
+}
+
 export class LogBook {
     private dbName = 'FT8LogDB';
     private storeName = 'qsos';
@@ -126,7 +136,9 @@ export class LogBook {
             processField("time_on", qso.time_on);
             processField("band", qso.band);
             processField("freq", qso.freq);
-            processField("mode", "FT8");
+            const { mode, submode } = adifMode(qso);
+            processField("mode", mode);
+            processField("submode", submode);
             processField("rst_sent", qso.rst_sent);
             processField("rst_rcvd", qso.rst_rcvd);
             processField("gridsquare", qso.gridsquare);

@@ -1,4 +1,4 @@
-import { QSO, logBook } from '../LogBook';
+import { QSO, adifMode, logBook } from '../LogBook';
 
 export interface CloudLogConfig {
   wavelogEnabled: boolean;
@@ -23,10 +23,9 @@ export class CloudLogService {
 
     processField("call", qso.call);
     processField("band", qso.band);
-    processField("mode", qso.mode || "FT8");
-    if (qso.submode) {
-      processField("submode", qso.submode);
-    }
+    const { mode, submode } = adifMode(qso);
+    processField("mode", mode);
+    processField("submode", submode);
     if (qso.freq) {
       const freqStr = Number(qso.freq).toFixed(6).replace(/\.?0+$/, "");
       processField("freq", freqStr);

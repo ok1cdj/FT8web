@@ -27,6 +27,7 @@ export const CHANGELOG: ChangelogEntry[] = [
     ],
     fixes: [
       'QSOs on 2 m, 70 cm and 23 cm (and now 13 cm, 6 cm and 3 cm) are logged with their band instead of an empty one; older ones get it filled in, so they count as worked again.',
+      'ADIF export and Wavelog upload now record FT4 QSOs as MODE MFSK / SUBMODE FT4 (the export file used to say FT8).',
     ],
   },
   {
