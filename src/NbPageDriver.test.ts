@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { NbPageDriver } from './CatManager.js';
+import { NbPageDriver, openNbPage, NB_PAGE_URL } from './CatManager.js';
 
 const NB_ORIGIN = 'https://ok1cdj.github.io';
 
@@ -217,6 +217,95 @@ describe('NbPageDriver', () => {
     expect(parent.postMessage).not.toHaveBeenCalled();
   });
 
+  it('a new driver replaces the old one, so only one listens (React dev runs the init twice)', async () => {
+    const listeners = new Set<(e: any) => void>();
+    const parent = { postMessage: vi.fn(), closed: false };
+    const win: any = {
+      parent, opener: null,
+      addEventListener: (_t: string, fn: (e: any) => void) => listeners.add(fn),
+      removeEventListener: (_t: string, fn: (e: any) => void) => listeners.delete(fn),
+    };
+    const deliver = (data: any) => { for (const fn of [...listeners]) fn({ data, origin: NB_ORIGIN, source: parent }); };
+
+    const first = new NbPageDriver({ win });
+    const firstConnect = first.connect();
+    const firstCheck = expect(firstConnect).rejects.toThrow('disconnected');
+    const second = new NbPageDriver({ win });
+    const secondConnect = second.connect();
+    await firstCheck;
+    expect(listeners.size).toBe(1);
+
+    deliver(ack);
+    await secondConnect;
+    const cb = vi.fn();
+    second.onRxAudio(cb);
+    deliver({ nb: 1, type: 'rx', pcm: new Float32Array(100), t0: 0 });
+    expect(cb).toHaveBeenCalledTimes(1);
+    await second.disconnect();
+    expect(listeners.size).toBe(0);
+  });
+
+  it('skips rx audio whose buffer is already detached', async () => {
+    const { driver, deliver } = setup();
+    const connecting = driver.connect();
+    deliver(ack);
+    await connecting;
+    const cb = vi.fn();
+    driver.onRxAudio(cb);
+    const pcm = new Float32Array(100);
+    structuredClone(pcm.buffer, { transfer: [pcm.buffer] }); // detach it
+    deliver({ nb: 1, type: 'rx', pcm, t0: 0 });
+    expect(cb).not.toHaveBeenCalled();
+    await driver.disconnect();
+  });
+
+  it('holds the tuned dial until the page confirms it', async () => {
+    const { driver, deliver } = setup();
+    const connecting = driver.connect();
+    deliver(ack);
+    await connecting;
+    const status = (dialHz: number) => ({ nb: 1, type: 'status', dialHz, band: 'qo', rx: true, tx: true, txBusy: false });
+    deliver(status(2400050000));
+    await driver.setFrequency(10489540000);
+    deliver(status(2400050000)); // sent before the page retuned
+    expect(await driver.getFrequency()).toBe(10489540000);
+    deliver(status(10489540000));
+    expect(await driver.getFrequency()).toBe(10489540000);
+    deliver(status(10489545000)); // the page moved on its own
+    expect(await driver.getFrequency()).toBe(10489545000);
+
+    await driver.setFrequency(10489550000); // refused by the page: give up after the hold
+    await vi.advanceTimersByTimeAsync(3500);
+    deliver(status(10489545000));
+    expect(await driver.getFrequency()).toBe(10489545000);
+    await driver.disconnect();
+  });
+
+  it('ignores a tx-done for a superseded transmission', async () => {
+    const { driver, parent, deliver } = setup();
+    const connecting = driver.connect();
+    deliver(ack);
+    await connecting;
+    parent.postMessage.mockClear();
+    const old = driver.transmit(new Float32Array(10), 50000, { startAt: 0, audioFreq: 1500 });
+    const oldId = parent.postMessage.mock.calls[0][0].id;
+    const oldCheck = expect(old).rejects.toThrow('superseded');
+    const next = driver.transmit(new Float32Array(10), 50000, { startAt: 15000, audioFreq: 1500 });
+    const nextId = parent.postMessage.mock.calls[1][0].id;
+    await oldCheck;
+    expect(nextId).not.toBe(oldId);
+
+    let settled = false;
+    next.then(() => { settled = true; }, () => { settled = true; });
+    deliver({ nb: 1, type: 'tx-done', id: oldId, ok: false, why: 'stopped' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+
+    deliver({ nb: 1, type: 'tx-done', id: nextId, ok: true, lateMs: 0 });
+    await expect(next).resolves.toEqual({ lateMs: 0 });
+    await driver.disconnect();
+  });
+
   it('disconnect removes the listener and rejects a pending transmission', async () => {
     const { driver, deliver, listeners } = setup();
     const connecting = driver.connect();
@@ -226,5 +315,31 @@ describe('NbPageDriver', () => {
     await driver.disconnect();
     await expect(done).rejects.toThrow('disconnected');
     expect(listeners.size).toBe(0);
+  });
+});
+
+describe('openNbPage', () => {
+  afterEach(() => { delete (globalThis as any).window; });
+
+  it('loads the NB page into a new window', () => {
+    const fresh: any = { closed: false, focus: vi.fn(), location: { href: 'about:blank' } };
+    (globalThis as any).window = { open: vi.fn(() => fresh) };
+    expect(openNbPage()).toBe(fresh);
+    expect((globalThis as any).window.open).toHaveBeenCalledWith('', 'nb-page');
+    expect(fresh.location.href).toBe(NB_PAGE_URL);
+    fresh.closed = true;
+  });
+
+  it('does not reload an NB page that is already open (after FT8web reloaded)', () => {
+    const location = {};
+    Object.defineProperty(location, 'href', {
+      get() { throw new Error('cross-origin'); },
+      set() { throw new Error('must not navigate'); },
+    });
+    const existing: any = { closed: false, focus: vi.fn(), location };
+    (globalThis as any).window = { open: vi.fn(() => existing) };
+    expect(openNbPage()).toBe(existing);
+    expect(existing.focus).toHaveBeenCalled();
+    existing.closed = true;
   });
 });

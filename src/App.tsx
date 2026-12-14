@@ -571,7 +571,7 @@ export default function App() {
   const [serialPort, setSerialPort] = useState<any>(null);
   const [catTestResult, setCatTestResult] = useState<string | null>(null);
   const [catConnected, setCatConnected] = useState<boolean>(false);
-  const vfoFreqRef = useRef(14074000);
+  const vfoFreqRef = useRef(vfoFreq);
   
   useEffect(() => {
     vfoFreqRef.current = vfoFreq;
@@ -617,6 +617,8 @@ export default function App() {
       }
       if (cat.onRxAudio) {
         cat.onRxAudio((pcm: Float32Array, _t0: number, fs: number) => {
+          // A buffer already transferred elsewhere is detached (length 0): nothing to play.
+          if (pcm.buffer.byteLength === 0) return;
           rxFeederRef.current?.port.postMessage({ pcm, fs }, [pcm.buffer]);
         });
       }
@@ -671,7 +673,14 @@ export default function App() {
       try {
         await initCatManager(serialPort, attempt);
         if (isActive) {
-          if (catMode === 'nb-page') setCatTestResult('NB page connected.');
+          if (catMode === 'nb-page') {
+            setCatTestResult('NB page connected.');
+            // Retune the page to the saved dial (e.g. QO-100 after a reload) when it is one of its
+            // bands (13 cm and up); otherwise follow the page's own dial through the polling below.
+            if (vfoFreqRef.current >= 2300e6) {
+              catRef.current?.setFrequency(vfoFreqRef.current).catch(e => console.error("CAT Set Freq Error:", e));
+            }
+          }
           startPolling();
         }
       } catch (err: any) {
@@ -713,7 +722,13 @@ export default function App() {
     setSerialPort(newPort);
   }, [cp2105Channel]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // The 13 cm and 3 cm (QO-100) dials have up to 11 digits, which the serial CAT drivers cannot
+  // encode (Icom BCD has 10, Yaesu FA 9): offer them only with the NB page or without CAT.
+  const microwaveOk = catMode === 'nb-page' || catMode === 'manual';
+  const MICROWAVE_HZ = 2300e6;
+
   const selectBand = (hz: number) => {
+    if (hz >= MICROWAVE_HZ && !microwaveOk) return;
     setVfoFreq(hz);
     setRxLog([]);
     setQsoLog([]);
@@ -725,8 +740,8 @@ export default function App() {
   const commitVfoInput = () => {
     setEditingVfo(false);
     const mhz = parseFloat(vfoInputStr.replace(',', '.'));
-    // Up to the 3 cm band (QO-100 downlink dial)
-    if (!isNaN(mhz) && mhz >= 1 && mhz <= 11000) {
+    // Up to the 3 cm band (QO-100 downlink dial) with the NB page or without CAT, else up to 70 cm
+    if (!isNaN(mhz) && mhz >= 1 && mhz <= (microwaveOk ? 11000 : 450)) {
       selectBand(Math.round(mhz * 1_000_000));
     }
   };
@@ -1920,7 +1935,7 @@ export default function App() {
           style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
         >
           <style>{`.band-control-bar::-webkit-scrollbar { display: none; }`}</style>
-          {BAND_FREQS.map(band => {
+          {BAND_FREQS.filter(band => band.hz < MICROWAVE_HZ || microwaveOk).map(band => {
             // If within 2kHz of standard FT8 frequency, consider it active
             const isActive = Math.abs(vfoFreq - band.hz) < 2000;
             return (

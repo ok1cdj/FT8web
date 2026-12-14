@@ -31,8 +31,8 @@ visible, see "Background tabs"), or one opens the other with `window.open`. FT8w
 Every received message is checked against an origin allowlist; anything else is ignored.
 
 - FT8web accepts the NB page from: `https://ok1cdj.github.io`, `http://localhost:8080` (NB `tools/web_serve.py`).
-- The NB page accepts FT8web from: `https://ft8web.ok1cdj.com`, the `devel` preview origin (exact URL, to be filled in),
-  `http://localhost:5173` (vite dev). The NB page transmits on FT8web's command, so no wildcards.
+- The NB page accepts FT8web from: `https://ft8web.ok1cdj.com`, the `devel` preview origin
+  `https://ft-8web-git-devel-ondrej-kolonicnys-projects.vercel.app`, `http://localhost:3000` (`npm run dev`). The NB page transmits on FT8web's command, so no wildcards.
 
 `postMessage(msg, targetOrigin)` always with the peer's exact origin, never `"*"`.
 
@@ -47,7 +47,7 @@ FT8web → NB page
 |---|---|---|
 | `hello` | `app: "ft8web"`, `ver` | handshake; repeat every 1 s until `hello-ack` (the peer may still be loading) |
 | `tune` | `hz` | the dial (USB carrier), Hz. In QO-100 mode the **downlink** dial, e.g. 10489540000; the page tunes RX there and TX to `hz - 8089.5e6` (+ its own calibration). On 13 cm the RF dial. |
-| `tx` | `pcm` Float32Array, `fs` (50000), `startAt` (epoch ms of the first sample), `audioFreq` | one FT8 / FT4 transmission as real audio at the C3's rate; the page makes the USB I/Q and streams it to the C3 |
+| `tx` | `id` (number, increasing), `pcm` Float32Array, `fs` (50000), `startAt` (epoch ms of the first sample), `audioFreq` | one FT8 / FT4 transmission as real audio at the C3's rate; the page makes the USB I/Q and streams it to the C3 |
 | `stop` | | abort the transmission now |
 
 NB page → FT8web
@@ -57,8 +57,12 @@ NB page → FT8web
 | `hello-ack` | `page: "nb"`, `ver`, `band` (`"qo"`, `"13"`, `"6"`), `rxFs` (12000) | handshake answer |
 | `status` | `dialHz`, `band`, `rx` (bool: audio flowing), `tx` (bool: a transmitter connected), `txBusy` | every 1 s and on change |
 | `rx` | `pcm` Float32Array (mono, `rxFs`), `t0` (epoch ms of its first sample) | USB audio of the receiver, dial at 0 Hz audio, about every 100 ms |
-| `tx-done` | `ok`, `why` (when not ok), `lateMs` | the transmission ended (all sent, stopped, or refused: e.g. outside the transponder, on a beacon slot, no callsign set in the page) |
+| `tx-done` | `id` (of the `tx` it answers), `ok`, `why` (when not ok), `lateMs` | the transmission ended (all sent, stopped, or refused: e.g. outside the transponder, on a beacon slot, no callsign set in the page) |
 | `error` | `why` | anything else worth showing |
+
+`id` (optional, backward compatible): FT8web numbers each `tx`; the page echoes the `id` in its `tx-done`, so a late
+`tx-done` of a superseded transmission (still on air when the next slot's `tx` arrived) is not taken for the new one's.
+FT8web ignores a `tx-done` whose `id` differs from the pending `tx`; a `tx-done` without `id` settles whatever is pending.
 
 Timing: FT8web sends `tx` at the slot start with `startAt` = slot start; the page starts the C3 as soon as it can (SSB ON
 takes ~0.3 s), drops the samples that are already late and reports `lateMs`. FT8 tolerates the resulting DT.

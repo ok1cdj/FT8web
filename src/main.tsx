@@ -4,7 +4,18 @@ import App from './App.tsx';
 import './index.css';
 
 // --- PWA Registration and Connection Monitoring ---
-if ('serviceWorker' in navigator) {
+// Not in dev (npm run dev): the worker would serve cached modules instead of the dev server's
+// and reload the page when it updates. Drop a worker left over from an earlier dev session.
+if ('serviceWorker' in navigator && import.meta.env.DEV) {
+  navigator.serviceWorker.getRegistrations()
+    .then((regs) => regs.forEach((r) => r.unregister()))
+    .catch(() => {});
+  caches.keys()
+    .then((keys) => keys.filter((k) => k.startsWith('webft8-pwa-cache')).forEach((k) => caches.delete(k)))
+    .catch(() => {});
+}
+
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js')
       .then((registration) => {

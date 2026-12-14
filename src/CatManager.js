@@ -1286,18 +1286,35 @@ const NB_PROTOCOL = 1;
 const NB_HELLO_INTERVAL_MS = 1000;
 const NB_CONNECT_TIMEOUT_MS = 15000;
 const NB_STATUS_STALE_MS = 5000;
+// After a tune, report the tuned dial until the page's status shows it (or this long passes),
+// so a status sent before the page retuned does not snap the VFO back.
+const NB_TUNE_HOLD_MS = 3000;
 
 // The NB page window FT8web opened itself (window.open must run in a click handler,
 // so it is opened outside the driver and remembered here).
 let nbOpenedWindow = null;
+
+// Only one driver may listen to the page: every listener gets the same rx message, and the
+// first one to transfer its PCM buffer detaches it for the others. A new connect replaces the old driver.
+let nbActiveDriver = null;
 
 export function openNbPage(url = NB_PAGE_URL) {
   if (nbOpenedWindow && !nbOpenedWindow.closed) {
     nbOpenedWindow.focus();
     return nbOpenedWindow;
   }
-  nbOpenedWindow = window.open(url, 'nb-page');
-  return nbOpenedWindow;
+  // window.open(url, name) would reload a page already open under that name (after FT8web
+  // itself reloaded and forgot it) and drop its USB / serial devices. Look the window up first.
+  const w = window.open('', 'nb-page');
+  if (!w) return null;
+  let isNew = false;
+  try {
+    isNew = w.location.href === 'about:blank'; // readable only for our own fresh blank window
+  } catch (e) { /* cross-origin: the NB page is already there */ }
+  if (isNew) w.location.href = url;
+  else w.focus();
+  nbOpenedWindow = w;
+  return w;
 }
 
 export class NbPageDriver {
@@ -1315,9 +1332,12 @@ export class NbPageDriver {
     this.status = null;          // last status
     this.statusAt = 0;
     this.rxCallback = null;
-    this.pendingTx = null;       // { resolve, reject }
+    this.pendingTx = null;       // { resolve, reject, id }
+    this.txId = 0;               // id of the last tx; the page echoes it in tx-done
     this.helloTimer = null;
     this.watchdogTimer = null;
+    this.tuneHz = 0;             // last tune, held until the status confirms it
+    this.tuneAt = 0;
     this.onMessage = this.onMessage.bind(this);
   }
 
@@ -1336,6 +1356,9 @@ export class NbPageDriver {
     if (this.findPeers().length === 0) {
       throw new Error('No NB page window: open FT8web from the NB page, or use "Open NB page"');
     }
+    // disconnect() does its work synchronously: no await, so the listener below is in place at once.
+    if (nbActiveDriver && nbActiveDriver !== this) nbActiveDriver.disconnect();
+    nbActiveDriver = this;
     this.win.addEventListener('message', this.onMessage);
 
     await new Promise((resolve, reject) => {
@@ -1347,7 +1370,9 @@ export class NbPageDriver {
         reject(new Error('NB page did not answer (check that it is open and allows this origin)'));
       }, NB_CONNECT_TIMEOUT_MS);
     }).catch((e) => {
+      // Rejected (timeout or disconnect): leave no listener behind.
       this.win.removeEventListener('message', this.onMessage);
+      if (nbActiveDriver === this) nbActiveDriver = null;
       throw e;
     });
 
@@ -1414,12 +1439,15 @@ export class NbPageDriver {
         break;
       case 'rx':
         if (!this.peer) return;
-        if (this.rxCallback && msg.pcm instanceof Float32Array) {
+        if (this.rxCallback && msg.pcm instanceof Float32Array && msg.pcm.buffer.byteLength > 0) {
           this.rxCallback(msg.pcm, msg.t0, this.info?.rxFs || 12000);
         }
         break;
       case 'tx-done':
         if (!this.peer || !this.pendingTx) return;
+        // A tx-done for an earlier, superseded transmission must not settle the current one.
+        // Pages that do not echo the id yet (protocol v1 without it) settle whatever is pending.
+        if (msg.id !== undefined && msg.id !== this.pendingTx.id) return;
         {
           const { resolve, reject } = this.pendingTx;
           this.pendingTx = null;
@@ -1442,10 +1470,16 @@ export class NbPageDriver {
   async setFrequency(freqHz) {
     if (!this.peer) return;
     this.send({ type: 'tune', hz: freqHz });
+    this.tuneHz = freqHz;
+    this.tuneAt = Date.now();
   }
 
   async getFrequency() {
     if (!this.status || Date.now() - this.statusAt > NB_STATUS_STALE_MS) return 0;
+    if (this.tuneHz) {
+      if (this.status.dialHz !== this.tuneHz && Date.now() - this.tuneAt < NB_TUNE_HOLD_MS) return this.tuneHz;
+      this.tuneHz = 0;
+    }
     return this.status.dialHz || 0;
   }
 
@@ -1469,10 +1503,11 @@ export class NbPageDriver {
     }
     // Transfer a buffer that holds exactly these samples.
     const own = pcm.byteOffset === 0 && pcm.byteLength === pcm.buffer.byteLength ? pcm : pcm.slice();
+    const id = ++this.txId;
     return new Promise((resolve, reject) => {
-      this.pendingTx = { resolve, reject };
+      this.pendingTx = { resolve, reject, id };
       try {
-        this.send({ type: 'tx', pcm: own, fs, startAt, audioFreq }, [own.buffer]);
+        this.send({ type: 'tx', id, pcm: own, fs, startAt, audioFreq }, [own.buffer]);
       } catch (e) {
         this.pendingTx = null;
         reject(e);
@@ -1499,6 +1534,7 @@ export class NbPageDriver {
       this.pendingTx = null;
     }
     if (this.win) this.win.removeEventListener('message', this.onMessage);
+    if (nbActiveDriver === this) nbActiveDriver = null;
     this.rxCallback = null;
     this.peer = null;
     this.peerOrigin = null;
