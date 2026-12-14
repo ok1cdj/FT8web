@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Activity, Settings, X, HelpCircle } from 'lucide-react';
-import { getCaptureWorkletUrl } from './AudioWorkletBlob';
+import { getCaptureWorkletUrl, getFeederWorkletUrl } from './AudioWorkletBlob';
 import { encodeFT8, encodeFT4 } from '@e04/ft8ts';
-import CatManager from './CatManager.js';
+import CatManager, { openNbPage } from './CatManager.js';
 import { UniversalSerialPort, WebSocketSerialPort } from './UniversalSerialPort';
 import FT8FSM, { QueuedCaller } from './FT8FSM';
 
@@ -17,6 +17,8 @@ import { dxccService } from './services/DxccService';
 import { externalStream } from './services/ExternalStreamService';
 import { pskReporter, PSKReporterService } from './services/PSKReporterService';
 import { extractTransmitterCallsign, isValidCallsign } from './services/pskReporterSpot';
+import { backfilledBand, getBandFromFreq, isQo100Downlink, logBandFromDial, qo100UplinkHz } from './bands';
+import { markEchoes } from './echo';
 
 export interface FT8DecodedMessage {
   time: string;
@@ -27,7 +29,12 @@ export interface FT8DecodedMessage {
   isDivider?: boolean;
   isTx?: boolean;
   isIncoming?: boolean;
+  isEcho?: boolean; // own transmission decoded back (full duplex, QO-100)
+  dt?: number;
 }
+
+// NB page bridge: TX audio goes to the ESP32-C3 at its own sample rate.
+const NB_TX_SAMPLE_RATE = 50000;
 
 // --- Compound-callsign hash persistence ------------------------------------
 // The decode worker's HashCallBook resolves hashed (non-standard) callsigns, but
@@ -146,7 +153,8 @@ export default function App() {
     { label: '6m', mhz: '50.3', hz: 50313000 },
     { label: '2m', mhz: '144.1', hz: 144174000 },
     { label: '70cm', mhz: '432.1', hz: 432174000 },
-    { label: '23cm', mhz: '1296.1', hz: 1296174000 }
+    { label: '23cm', mhz: '1296.1', hz: 1296174000 },
+    { label: 'QO-100', mhz: '10489.5', hz: 10489540000 }
   ];
 
   const BAND_FREQS_FT4 = [
@@ -159,7 +167,9 @@ export default function App() {
     { label: '12m', mhz: '24.9', hz: 24919000 },
     { label: '10m', mhz: '28.1', hz: 28180000 },
     { label: '6m',  mhz: '50.3', hz: 50318000 },
-    { label: '2m',  mhz: '144.1', hz: 144170000 }
+    { label: '2m',  mhz: '144.1', hz: 144170000 },
+    // QO-100: FT4 shares the FT8 dial (10489.540 MHz downlink)
+    { label: 'QO-100', mhz: '10489.5', hz: 10489540000 }
   ];
 
   const [vfoFreq, setVfoFreq] = useState<number>(() => {
@@ -272,28 +282,12 @@ export default function App() {
     return localStorage.getItem('ft8_dxccIgnoreMode') === 'true';
   });
 
-  // Helper to determine band from VFO frequency
-  const getBandFromFreq = useCallback((freqInHz: number): string => {
-      const mhz = freqInHz / 1e6;
-      if (mhz >= 1.8 && mhz <= 2.0) return "160m";
-      if (mhz >= 3.5 && mhz <= 4.0) return "80m";
-      if (mhz >= 5.3 && mhz <= 5.4) return "60m";
-      if (mhz >= 7.0 && mhz <= 7.3) return "40m";
-      if (mhz >= 10.1 && mhz <= 10.2) return "30m";
-      if (mhz >= 14.0 && mhz <= 14.35) return "20m";
-      if (mhz >= 18.068 && mhz <= 18.168) return "17m";
-      if (mhz >= 21.0 && mhz <= 21.45) return "15m";
-      if (mhz >= 24.89 && mhz <= 24.99) return "12m";
-      if (mhz >= 28.0 && mhz <= 29.7) return "10m";
-      if (mhz >= 50.0 && mhz <= 54.0) return "6m";
-      return "";
-  }, []);
 
   const loadWorkedCallsigns = useCallback(async () => {
-    const currentBand = getBandFromFreq(vfoFreq);
+    const currentBand = logBandFromDial(vfoFreq);
     const set = await LogbookService.getWorkedCallsigns(currentBand, mode, dxccIgnoreMode);
     setWorkedCallsigns(set);
-  }, [vfoFreq, getBandFromFreq, mode, dxccIgnoreMode]);
+  }, [vfoFreq, mode, dxccIgnoreMode]);
 
   useEffect(() => {
     loadWorkedCallsigns();
@@ -309,6 +303,20 @@ export default function App() {
     };
   }, [loadWorkedCallsigns]);
 
+  // QSOs on 2 m and up used to be logged with an empty band: fill it in from the frequency,
+  // then refresh the worked-before sets (they now look these bands up by name).
+  const backfillBands = async (): Promise<void> => {
+    let changed = false;
+    for (const qso of await logBook.getAllQSOs()) {
+      const band = backfilledBand(qso.band, qso.freq);
+      if (band) {
+        await logBook.updateQSO({ ...qso, band }).catch(() => {});
+        changed = true;
+      }
+    }
+    if (changed) window.dispatchEvent(new Event('qso-logged'));
+  };
+
   const backfillDxcc = async (): Promise<void> => {
     const qsos = await logBook.getAllQSOs();
     for (const qso of qsos) {
@@ -321,7 +329,7 @@ export default function App() {
 
   const loadWorkedDxccEntities = useCallback(async () => {
     if (!dxccService.loaded) return;
-    const currentBand = getBandFromFreq(vfoFreq);
+    const currentBand = logBandFromDial(vfoFreq);
     const qsos = await logBook.getAllQSOs();
     const worked = new Set<string>();
     for (const qso of qsos) {
@@ -333,10 +341,12 @@ export default function App() {
       if (entity) worked.add(entity.primaryPrefix);
     }
     setWorkedDxccEntities(worked);
-  }, [vfoFreq, getBandFromFreq, mode, dxccIgnoreMode]);
+  }, [vfoFreq, mode, dxccIgnoreMode]);
 
   useEffect(() => {
     dxccService.load().then(async () => {
+      // Before the DXCC backfill: both rewrite whole records, so they must not overlap.
+      await backfillBands().catch(e => console.warn('[LogBook] Band backfill failed:', e));
       if (!dxccService.loaded) { setDxccReady(true); return; }
       try {
         await backfillDxcc();
@@ -359,8 +369,8 @@ export default function App() {
     return () => window.removeEventListener('qso-logged', loadWorkedDxccEntities);
   }, [loadWorkedDxccEntities, dxccReady]);
 
-  const [catMode, setCatMode] = useState<'manual'|'kenwood'|'yaesu'|'old-yaesu'|'elecraft'|'qdx'|'icom'|'icom-ws'>(() => {
-    const saved = localStorage.getItem('ft8_catMode') as 'manual'|'kenwood'|'yaesu'|'old-yaesu'|'elecraft'|'qdx'|'icom'|'icom-ws';
+  const [catMode, setCatMode] = useState<'manual'|'kenwood'|'yaesu'|'old-yaesu'|'elecraft'|'qdx'|'icom'|'icom-ws'|'nb-page'>(() => {
+    const saved = localStorage.getItem('ft8_catMode') as 'manual'|'kenwood'|'yaesu'|'old-yaesu'|'elecraft'|'qdx'|'icom'|'icom-ws'|'nb-page';
     const isAndroid = /Android/i.test(navigator.userAgent);
     if (isAndroid && saved === 'qdx') {
       return 'manual';
@@ -568,12 +578,18 @@ export default function App() {
   }, [vfoFreq]);
 
   const catRef = useRef<CatManager | null>(null);
+  // NB page mode: RX audio arrives over postMessage and is fed into the audio graph here.
+  const rxFeederRef = useRef<AudioWorkletNode | null>(null);
+  const catModeRef = useRef(catMode);
+  useEffect(() => { catModeRef.current = catMode; }, [catMode]);
+  // Bumped to re-run the CAT init (NB page: reconnect, or after opening the page).
+  const [catReconnect, setCatReconnect] = useState(0);
 
   // Auto-connect to previously permitted serial port if any, or WebSocket for icom-ws
   useEffect(() => {
     if (catMode === 'icom-ws') {
       if (civWsUrl) setSerialPort(new WebSocketSerialPort(civWsUrl));
-    } else if ('serial' in navigator && catMode !== 'manual') {
+    } else if ('serial' in navigator && catMode !== 'manual' && catMode !== 'nb-page') {
       (navigator as any).serial.getPorts().then((ports: any[]) => {
         if (ports.length > 0) {
           setSerialPort(ports[0]);
@@ -582,7 +598,9 @@ export default function App() {
     }
   }, []);
 
-  const initCatManager = async (port: any) => {
+  // `attempt` lets the init effect cancel a connect still in progress (the NB page
+  // handshake can take seconds): its cleanup marks it stale and disconnects `attempt.cat`.
+  const initCatManager = async (port: any, attempt?: { stale: boolean; cat: CatManager | null }) => {
     try {
       const parsedAddr = parseInt(icomAddress, 16);
       const cat = new CatManager({ 
@@ -590,11 +608,23 @@ export default function App() {
         icomAddress: isNaN(parsedAddr) ? 0x94 : parsedAddr,
         baudRate: catBaudRate
       } as any);
+      if (attempt) attempt.cat = cat;
       await cat.connect(port);
+      if (attempt?.stale) {
+        // Superseded while connecting: never let it replace the current driver.
+        await cat.disconnect().catch(() => {});
+        throw new Error('superseded');
+      }
+      if (cat.onRxAudio) {
+        cat.onRxAudio((pcm: Float32Array, _t0: number, fs: number) => {
+          rxFeederRef.current?.port.postMessage({ pcm, fs }, [pcm.buffer]);
+        });
+      }
       catRef.current = cat;
       setCatConnected(true);
       return cat;
     } catch (e: any) {
+      if (attempt?.stale) throw e;
       console.error("CAT Init error:", e);
       setCatConnected(false);
       throw e;
@@ -603,7 +633,8 @@ export default function App() {
 
   // Poll CAT frequency
   useEffect(() => {
-    if (!serialPort || catMode === 'manual') {
+    // The NB page needs no serial port.
+    if ((!serialPort && catMode !== 'nb-page') || catMode === 'manual') {
       if (catRef.current) {
         catRef.current.disconnect().catch(err => console.error("Error disconnecting CAT:", err));
         catRef.current = null;
@@ -614,6 +645,7 @@ export default function App() {
 
     let interval: any;
     let isActive = true;
+    const attempt: { stale: boolean; cat: CatManager | null } = { stale: false, cat: null };
 
     const startPolling = () => {
       interval = setInterval(() => {
@@ -637,8 +669,9 @@ export default function App() {
 
       if (!isActive) return;
       try {
-        await initCatManager(serialPort);
+        await initCatManager(serialPort, attempt);
         if (isActive) {
+          if (catMode === 'nb-page') setCatTestResult('NB page connected.');
           startPolling();
         }
       } catch (err: any) {
@@ -653,6 +686,11 @@ export default function App() {
 
     return () => {
       isActive = false;
+      attempt.stale = true;
+      // An NB page handshake still waiting: abort it now (serial drivers are dropped once connect returns).
+      if (catMode === 'nb-page' && attempt.cat && attempt.cat !== catRef.current) {
+        attempt.cat.disconnect().catch(() => {});
+      }
       if (interval) clearInterval(interval);
       if (catRef.current) {
         const oldCat = catRef.current;
@@ -661,7 +699,7 @@ export default function App() {
         oldCat.disconnect().catch(err => console.error("Error disconnecting on cleanup:", err));
       }
     };
-  }, [serialPort, catMode, catBaudRate, icomAddress, civWsUrl]);
+  }, [serialPort, catMode, catBaudRate, icomAddress, civWsUrl, catReconnect]);
 
   // When the user changes the CP2105 channel while a dual-port device is already
   // selected, swap to a new wrapper using the same USB device — no picker shown.
@@ -687,7 +725,8 @@ export default function App() {
   const commitVfoInput = () => {
     setEditingVfo(false);
     const mhz = parseFloat(vfoInputStr.replace(',', '.'));
-    if (!isNaN(mhz) && mhz >= 1 && mhz <= 450) {
+    // Up to the 3 cm band (QO-100 downlink dial)
+    if (!isNaN(mhz) && mhz >= 1 && mhz <= 11000) {
       selectBand(Math.round(mhz * 1_000_000));
     }
   };
@@ -733,8 +772,17 @@ export default function App() {
     setCatTestResult('Connecting to ' + civWsUrl + '...');
   };
 
+  const handleOpenNbPage = () => {
+    if (!openNbPage()) {
+      setCatTestResult('Popup blocked: allow popups for this site, or open FT8web from the NB page.');
+      return;
+    }
+    setCatTestResult('Waiting for the NB page...');
+    setCatReconnect(n => n + 1);
+  };
+
   const handleTestCat = async () => {
-    if (!serialPort) {
+    if (!serialPort && catMode !== 'nb-page') {
       setCatTestResult("Please select a serial port first.");
       return;
     }
@@ -743,12 +791,18 @@ export default function App() {
       setCatTestResult("Testing connection...");
       let cat = catRef.current;
       if (!cat) {
+        if (catMode === 'nb-page') {
+          // The init effect owns the NB page connection: re-run it rather than open a second one.
+          setCatTestResult('Not connected: waiting for the NB page...');
+          setCatReconnect(n => n + 1);
+          return;
+        }
         cat = await initCatManager(serialPort);
       }
       
       const freq = await cat.getFrequency();
       setCatTestResult(`Success! Freq: ${freq} Hz`);
-      setVfoFreq(freq);
+      if (freq > 0) setVfoFreq(freq);
     } catch (e: any) {
       console.error("CAT Test error:", e);
       setCatTestResult("Error: " + e.message);
@@ -895,10 +949,13 @@ export default function App() {
   // Core References
 
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const sourceNodeRef = useRef<AudioNode | null>(null);
   const captureNodeRef = useRef<AudioWorkletNode | null>(null);
   const txSourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
   const queuedTxMessageRef = useRef<string | null>(null);
+  // Counts transmissions handed to a driver's transmit(); a settling promise only
+  // clears isTransmitting when it still belongs to the latest one (stopTx bumps it).
+  const txSeqRef = useRef(0);
 
   const startTx = useCallback(async (message: string) => {
     setIsTransmitting(true);
@@ -930,6 +987,41 @@ export default function App() {
         } catch (err: any) {
             console.error("[CAT TX] PTT keying failed:", err);
         }
+    }
+
+    // NB page: the driver carries the audio to the transmitter itself.
+    const cat = catRef.current;
+    if (cat && cat.transmit && catMode !== 'manual') {
+        const periodMs = modeRef.current === 'FT4' ? 7500 : 15000;
+        const startAt = Math.floor(Date.now() / periodMs) * periodMs; // called at the slot start
+        const seq = ++txSeqRef.current;
+        try {
+            const pcm = modeRef.current === 'FT4'
+              ? encodeFT4(message, { sampleRate: NB_TX_SAMPLE_RATE, baseFrequency: audioFreq })
+              : encodeFT8(message, { sampleRate: NB_TX_SAMPLE_RATE, baseFrequency: audioFreq });
+            cat.transmit(pcm, NB_TX_SAMPLE_RATE, { startAt, audioFreq })
+              .then(({ lateMs }: { lateMs: number }) => {
+                  if (lateMs) console.log(`[NB TX] Transmission started ${lateMs} ms late`);
+              })
+              .catch((err: any) => {
+                  if (txSeqRef.current !== seq) return;
+                  console.warn("[NB TX] Transmission failed:", err.message);
+                  setQsoLog(prev => [{
+                      time: new Date().toISOString().substring(11, 19).replace(/:/g, ''),
+                      snr: 0,
+                      freq: txFreqRef.current,
+                      message: `!! TX failed: ${err.message}`,
+                      isTx: true
+                  }, ...prev].slice(0, 100));
+              })
+              .finally(() => {
+                  if (txSeqRef.current === seq) setIsTransmitting(false);
+              });
+        } catch (err) {
+            console.error("FT8 Encoding Error:", err);
+            setIsTransmitting(false);
+        }
+        return;
     }
 
     const ctx = audioCtxRef.current;
@@ -984,6 +1076,7 @@ export default function App() {
   // Clean up any active TX
   const stopTx = useCallback(() => {
     queuedTxMessageRef.current = null;
+    txSeqRef.current++;
     if (txSourceNodeRef.current) {
         try {
             txSourceNodeRef.current.stop();
@@ -1063,13 +1156,17 @@ export default function App() {
         const decPeriodIndex = Math.floor(_totalSec / (modeRef.current === 'FT4' ? 7.5 : 15)) % 2;
         payload.forEach((msg: FT8DecodedMessage) => { msg.periodIndex = decPeriodIndex; });
 
+        // Own transmission heard back (full duplex, QO-100): shown in the RX list only,
+        // kept away from the FSM, the QSO log routing and the spotting services.
+        const others: FT8DecodedMessage[] = markEchoes(payload, myCallRef.current);
+
         // Persist any compound callsigns seen so they resolve after a reload.
         if (payload.length > 0) {
           rememberHashCalls(payload.flatMap((msg: FT8DecodedMessage) => callsignTokens(msg.message)));
         }
 
-        externalStream.sendDecodes(payload, vfoFreqRef.current, modeRef.current);
-        pskReporter.reportDecodes(payload, vfoFreqRef.current, modeRef.current, {
+        externalStream.sendDecodes(others, vfoFreqRef.current, modeRef.current);
+        pskReporter.reportDecodes(others, vfoFreqRef.current, modeRef.current, {
           myCall: myCallRef.current,
           myGrid: myGridRef.current,
         });
@@ -1106,10 +1203,10 @@ export default function App() {
         }
         
         if (autoSequenceRef.current && fsmRef.current) {
-            fsmRef.current.onPeriodDecodeReady(payload, decPeriodIndex);
-        } else if (payload.length > 0) {
+            fsmRef.current.onPeriodDecodeReady(others, decPeriodIndex);
+        } else if (others.length > 0) {
             // Route to QSO Log based on rules
-            const incomingQsoMessages = payload.filter((msg: FT8DecodedMessage) => {
+            const incomingQsoMessages = others.filter((msg: FT8DecodedMessage) => {
                 const myCall = (myCallRef.current || '').replace(/[<>]/g, '').toUpperCase();
                 const targetCall = (targetCallRef.current || '').replace(/[<>]/g, '').toUpperCase();
 
@@ -1147,8 +1244,9 @@ export default function App() {
   }, []);
 
   const drawWaterfall = useCallback((time: number) => {
-    // TX Freeze Logic: completely freeze waterfall if Transmitting
-    if (isTransmittingRef.current) return;
+    // TX Freeze Logic: completely freeze waterfall if Transmitting,
+    // except in full duplex (NB page: RX on 10 GHz, TX on 2.4 GHz) where it shows our own signal
+    if (isTransmittingRef.current && catModeRef.current !== 'nb-page') return;
 
     // Throttle to 100ms (10fps). 1 pixel per frame = 10 px / sec.
     if (time - lastDrawTimeRef.current < 100) return;
@@ -1253,6 +1351,7 @@ export default function App() {
             audioCtxRef.current = null;
         }
         sourceNodeRef.current = null;
+        rxFeederRef.current = null;
         analyserRef.current = null;
         captureNodeRef.current = null;
         setAudioActive(false);
@@ -1275,6 +1374,7 @@ export default function App() {
         }
         audioCtxRef.current = null;
         sourceNodeRef.current = null;
+        rxFeederRef.current = null;
         analyserRef.current = null;
         captureNodeRef.current = null;
         // Tiny 250ms sleep to allow the Android OS audio hardware thread to completely free/recycle the input handles.
@@ -1284,33 +1384,36 @@ export default function App() {
       // 1. First get the MediaStream from getUserMedia BEFORE creating/resuming AudioContext.
       // This is crucial on Android because if the user selects a non-existent or locked device,
       // creating/resuming the context first can get WebAudio out-of-sync or stuck in a broken state.
-      let stream: MediaStream;
-      try {
-        // Try strict targetDeviceId exact mode first if specified.
-        // DO NOT pass electronic DSP constraints (echoCancellation, etc.) here to prevent Android driver / HAL crash on raw USB adapters.
-        stream = await navigator.mediaDevices.getUserMedia({ 
-          audio: targetDeviceId ? { deviceId: { exact: targetDeviceId } } : true
-        });
-        console.log('[Audio] Successfully acquired media stream with exact constraint:', targetDeviceId);
-      } catch (err: any) {
-        console.warn('[Audio] getUserMedia strict constraints failed, attempting fallback to ideal deviceId constraint:', err);
+      // NB page mode: no microphone, the audio arrives from the page (feeder worklet below).
+      let stream: MediaStream | null = null;
+      if (catMode !== 'nb-page') {
         try {
-          // Retry using "ideal" constraint without voice-processing DSP constraints to avoid USB driver rejections.
+          // Try strict targetDeviceId exact mode first if specified.
+          // DO NOT pass electronic DSP constraints (echoCancellation, etc.) here to prevent Android driver / HAL crash on raw USB adapters.
           stream = await navigator.mediaDevices.getUserMedia({ 
-            audio: targetDeviceId ? { deviceId: { ideal: targetDeviceId } } : true
+            audio: targetDeviceId ? { deviceId: { exact: targetDeviceId } } : true
           });
-          console.log('[Audio] Successfully acquired stream using ideal constraint:', targetDeviceId);
-        } catch (err2) {
-          console.error('[Audio] getUserMedia of target device failed, falling back to default input with DSP safety. Error:', err2);
-          // Standard ultimate default fallback - request simply any audio input but explicitly disable mobile phone line DSP voice processing filters for FT8.
-          stream = await navigator.mediaDevices.getUserMedia({ 
-            audio: {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            } 
-          });
-          console.log('[Audio] Acquired default system microphone with DSP filters turned off');
+          console.log('[Audio] Successfully acquired media stream with exact constraint:', targetDeviceId);
+        } catch (err: any) {
+          console.warn('[Audio] getUserMedia strict constraints failed, attempting fallback to ideal deviceId constraint:', err);
+          try {
+            // Retry using "ideal" constraint without voice-processing DSP constraints to avoid USB driver rejections.
+            stream = await navigator.mediaDevices.getUserMedia({ 
+              audio: targetDeviceId ? { deviceId: { ideal: targetDeviceId } } : true
+            });
+            console.log('[Audio] Successfully acquired stream using ideal constraint:', targetDeviceId);
+          } catch (err2) {
+            console.error('[Audio] getUserMedia of target device failed, falling back to default input with DSP safety. Error:', err2);
+            // Standard ultimate default fallback - request simply any audio input but explicitly disable mobile phone line DSP voice processing filters for FT8.
+            stream = await navigator.mediaDevices.getUserMedia({ 
+              audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+              } 
+            });
+            console.log('[Audio] Acquired default system microphone with DSP filters turned off');
+          }
         }
       }
 
@@ -1333,7 +1436,15 @@ export default function App() {
           (ctx as any).setSinkId(selectedOutputDeviceId).catch((e: any) => console.error("setSinkId fail:", e));
       }
       
-      const source = ctx.createMediaStreamSource(stream);
+      let source: AudioNode;
+      if (stream) {
+        source = ctx.createMediaStreamSource(stream);
+      } else {
+        await ctx.audioWorklet.addModule(getFeederWorkletUrl());
+        const feeder = new AudioWorkletNode(ctx, 'feeder-processor', { numberOfInputs: 0, outputChannelCount: [1] });
+        rxFeederRef.current = feeder;
+        source = feeder;
+      }
       sourceNodeRef.current = source;
       
       // Waterfall visualizer pipeline
@@ -1477,32 +1588,20 @@ export default function App() {
             const dateStr = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}`;
             const timeStr = `${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
             
-            // Helper to determine band from VFO frequency
-            const getBandFromFreq = (freqInHz: number): string => {
-                const mhz = freqInHz / 1e6;
-                if (mhz >= 1.8 && mhz <= 2.0) return "160m";
-                if (mhz >= 3.5 && mhz <= 4.0) return "80m";
-                if (mhz >= 5.3 && mhz <= 5.4) return "60m";
-                if (mhz >= 7.0 && mhz <= 7.3) return "40m";
-                if (mhz >= 10.1 && mhz <= 10.2) return "30m";
-                if (mhz >= 14.0 && mhz <= 14.35) return "20m";
-                if (mhz >= 18.068 && mhz <= 18.168) return "17m";
-                if (mhz >= 21.0 && mhz <= 21.45) return "15m";
-                if (mhz >= 24.89 && mhz <= 24.99) return "12m";
-                if (mhz >= 28.0 && mhz <= 29.7) return "10m";
-                if (mhz >= 50.0 && mhz <= 54.0) return "6m";
-                return "";
-            };
-
             const currentVfo = vfoFreqRef.current;
 
             const dxccEntity = dxccService.lookup(qsoData.call);
+            // QO-100: the VFO is the downlink dial; log the uplink as BAND/FREQ, the downlink as BAND_RX/FREQ_RX
+            const sat = isQo100Downlink(currentVfo)
+                ? { prop_mode: 'SAT', sat_name: 'QO-100', band_rx: getBandFromFreq(currentVfo), freq_rx: currentVfo / 1e6 }
+                : {};
             const qsoRecord: QSO = {
                 call: qsoData.call,
                 qso_date: dateStr,
                 time_on: timeStr,
-                band: getBandFromFreq(currentVfo),
-                freq: currentVfo / 1e6,
+                band: logBandFromDial(currentVfo),
+                freq: (isQo100Downlink(currentVfo) ? qo100UplinkHz(currentVfo) : currentVfo) / 1e6,
+                ...sat,
                 mode: modeRef.current,
                 submode: "",
                 rst_sent: qsoData.rst_sent || "",
@@ -1846,7 +1945,7 @@ export default function App() {
             const newMode = mode === 'FT8' ? 'FT4' : 'FT8';
             const freqs = newMode === 'FT4' ? BAND_FREQS_FT4 : BAND_FREQS_FT8;
             const currentBand = getBandFromFreq(vfoFreq);
-            const match = freqs.find(b => b.label === currentBand);
+            const match = freqs.find(b => getBandFromFreq(b.hz) === currentBand);
             setMode(newMode);
             if (match) selectBand(match.hz);
           }}
@@ -1916,6 +2015,27 @@ export default function App() {
                     return (
                       <div key={i} className="flex items-center justify-center py-2 opacity-50">
                          <span className="text-[9px] font-mono tracking-widest text-text-muted">{log.message}</span>
+                      </div>
+                    );
+                  }
+
+                  if (log.isEcho) {
+                    // Own transmission decoded back through the transponder: informative only, not clickable
+                    return (
+                      <div
+                        key={i}
+                        className="grid grid-cols-[55px_40px_60px_1fr] gap-2 p-1 rounded text-[11px] items-center opacity-50"
+                        title="Own transmission decoded back (SNR / DT through the transponder)"
+                      >
+                        <span className="text-zinc-500">{log.time}</span>
+                        <span className="text-text-muted">{log.snr}</span>
+                        <span className="text-text-muted">{log.freq}Hz</span>
+                        <span className="text-text-muted italic flex items-center flex-wrap">
+                          {log.message}
+                          <span className="ml-1.5 inline-flex items-center text-[7.5px] px-1 py-0.2 rounded font-mono font-bold uppercase not-italic bg-neutral-200 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400 border border-neutral-300 dark:border-neutral-700/60 leading-none select-none">
+                            Echo{log.dt !== undefined ? ` DT ${log.dt.toFixed(1)}` : ''}
+                          </span>
+                        </span>
                       </div>
                     );
                   }
@@ -2423,7 +2543,7 @@ export default function App() {
                 <label className="text-[10px] uppercase tracking-widest text-text-muted">Protocol Mode</label>
                 <select 
                   value={catMode}
-                  onChange={e => setCatMode(e.target.value as 'manual' | 'kenwood' | 'yaesu' | 'old-yaesu' | 'elecraft' | 'qdx' | 'icom')}
+                  onChange={e => setCatMode(e.target.value as 'manual' | 'kenwood' | 'yaesu' | 'old-yaesu' | 'elecraft' | 'qdx' | 'icom' | 'icom-ws' | 'nb-page')}
                   className="bg-app border border-border-input text-text-main rounded px-3 py-2 text-xs font-mono w-full focus:outline-none focus:border-[#4caf50]"
                 >
                   <option value="manual">Manual (No CAT / iOS)</option>
@@ -2438,10 +2558,19 @@ export default function App() {
                   )}
                   <option value="icom">Icom (CI-V)</option>
                   <option value="icom-ws">Icom CI-V (WebSocket / ESP32)</option>
+                  <option value="nb-page">NB page (ESP32 13 cm / QO-100)</option>
                 </select>
               </div>
 
-              {catMode !== 'manual' && catMode !== 'icom-ws' && (
+              {catMode === 'nb-page' && (
+                <span className="text-[10px] text-text-muted font-mono leading-tight">
+                  The NB page owns the receiver and the transmitter; FT8web gets its audio and keys it through the page.
+                  Open FT8web from the NB page, or open the page from here. Keep FT8web visible: decoding and TX timing
+                  stop in a background tab. Start Audio after the page is connected.
+                </span>
+              )}
+
+              {catMode !== 'manual' && catMode !== 'icom-ws' && catMode !== 'nb-page' && (
                 <div className="flex flex-col gap-1">
                   <label className="text-[10px] uppercase tracking-widest text-text-muted">Baud Rate</label>
                   <select 
@@ -2515,7 +2644,22 @@ export default function App() {
               {catMode !== 'manual' && (
                 <div className="flex flex-col gap-2 pt-2">
                   <div className="flex gap-2">
-                    {catMode === 'icom-ws' ? (
+                    {catMode === 'nb-page' ? (
+                      <>
+                        <button
+                          onClick={handleOpenNbPage}
+                          className="flex-1 bg-app border border-border-input text-text-main hover:bg-[#4caf50] hover:text-white hover:border-[#4caf50] rounded px-3 py-2 text-xs font-mono font-bold transition-colors"
+                        >
+                          Open NB page
+                        </button>
+                        <button
+                          onClick={() => { setCatTestResult('Waiting for the NB page...'); setCatReconnect(n => n + 1); }}
+                          className="flex-1 bg-app border border-border-input text-text-main hover:bg-[#4caf50] hover:text-white hover:border-[#4caf50] rounded px-3 py-2 text-xs font-mono font-bold transition-colors"
+                        >
+                          {catConnected ? 'Reconnect' : 'Connect'}
+                        </button>
+                      </>
+                    ) : catMode === 'icom-ws' ? (
                       <button
                         onClick={handleConnectCivWs}
                         className="flex-1 bg-app border border-border-input text-text-main hover:bg-[#4caf50] hover:text-white hover:border-[#4caf50] rounded px-3 py-2 text-xs font-mono font-bold transition-colors"
@@ -2532,7 +2676,7 @@ export default function App() {
                     )}
                     <button
                       onClick={handleTestCat}
-                      disabled={!serialPort}
+                      disabled={!serialPort && catMode !== 'nb-page'}
                       className="flex-1 bg-app border border-border-input text-text-main hover:bg-[#4caf50] hover:text-white hover:border-[#4caf50] disabled:opacity-50 disabled:hover:bg-app disabled:hover:border-border-input disabled:hover:text-text-main rounded px-3 py-2 text-xs font-mono font-bold transition-colors"
                     >
                       Test CAT

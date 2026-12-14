@@ -1274,12 +1274,244 @@ class ElecraftDriver {
 }
 
 // ---------------------------------------------------------
+// Variant H: NB page bridge (ESP32 13 cm / QO-100)
+// ---------------------------------------------------------
+// The NB page (https://ok1cdj.github.io/ESP32-13cm-NB/) owns the receiver (WebUSB)
+// and the transmitter (Web Serial); FT8web talks to it over postMessage, protocol v1:
+// see nb-page-plan.md. No serial port is used.
+
+export const NB_PAGE_URL = 'https://ok1cdj.github.io/ESP32-13cm-NB/';
+export const NB_PAGE_ORIGINS = ['https://ok1cdj.github.io', 'http://localhost:8080'];
+const NB_PROTOCOL = 1;
+const NB_HELLO_INTERVAL_MS = 1000;
+const NB_CONNECT_TIMEOUT_MS = 15000;
+const NB_STATUS_STALE_MS = 5000;
+
+// The NB page window FT8web opened itself (window.open must run in a click handler,
+// so it is opened outside the driver and remembered here).
+let nbOpenedWindow = null;
+
+export function openNbPage(url = NB_PAGE_URL) {
+  if (nbOpenedWindow && !nbOpenedWindow.closed) {
+    nbOpenedWindow.focus();
+    return nbOpenedWindow;
+  }
+  nbOpenedWindow = window.open(url, 'nb-page');
+  return nbOpenedWindow;
+}
+
+export class NbPageDriver {
+  /**
+   * @param {Object} [opts]
+   * @param {Window} [opts.win] - own window (injectable for tests)
+   * @param {string[]} [opts.origins] - accepted NB page origins
+   */
+  constructor(opts = {}) {
+    this.win = opts.win || (typeof window !== 'undefined' ? window : null);
+    this.origins = opts.origins || NB_PAGE_ORIGINS;
+    this.peer = null;
+    this.peerOrigin = null;
+    this.info = null;            // last hello-ack
+    this.status = null;          // last status
+    this.statusAt = 0;
+    this.rxCallback = null;
+    this.pendingTx = null;       // { resolve, reject }
+    this.helloTimer = null;
+    this.watchdogTimer = null;
+    this.onMessage = this.onMessage.bind(this);
+  }
+
+  /** Candidate peer windows: the framing NB page, the opener, or the window we opened. */
+  findPeers() {
+    const w = this.win;
+    const peers = [];
+    if (w.parent && w.parent !== w) peers.push(w.parent);
+    if (w.opener && !w.opener.closed) peers.push(w.opener);
+    if (nbOpenedWindow && !nbOpenedWindow.closed) peers.push(nbOpenedWindow);
+    return peers;
+  }
+
+  async connect() {
+    if (!this.win) throw new Error('NB page bridge needs a browser window');
+    if (this.findPeers().length === 0) {
+      throw new Error('No NB page window: open FT8web from the NB page, or use "Open NB page"');
+    }
+    this.win.addEventListener('message', this.onMessage);
+
+    await new Promise((resolve, reject) => {
+      this.handshake = { resolve, reject };
+      this.startHello();
+      this.connectTimer = setTimeout(() => {
+        this.handshake = null;
+        this.stopHello();
+        reject(new Error('NB page did not answer (check that it is open and allows this origin)'));
+      }, NB_CONNECT_TIMEOUT_MS);
+    }).catch((e) => {
+      this.win.removeEventListener('message', this.onMessage);
+      throw e;
+    });
+
+    // If the page stops reporting (reload, closed), go back to saying hello until it answers again.
+    this.watchdogTimer = setInterval(() => {
+      if (this.peerOrigin && Date.now() - this.statusAt > NB_STATUS_STALE_MS && !this.helloTimer) {
+        this.peerOrigin = null;
+        this.peer = null;
+        // Its tx-done can no longer be accepted: settle the transmission now.
+        if (this.pendingTx) {
+          this.pendingTx.reject(new Error('NB page stopped responding'));
+          this.pendingTx = null;
+        }
+        this.startHello();
+      }
+    }, NB_HELLO_INTERVAL_MS);
+  }
+
+  startHello() {
+    this.stopHello();
+    const sayHello = () => {
+      // The peer's origin is not known yet: address each allowed origin, the browser drops the rest.
+      for (const peer of this.findPeers()) {
+        for (const origin of this.origins) {
+          try {
+            peer.postMessage({ nb: NB_PROTOCOL, type: 'hello', app: 'ft8web', ver: 1 }, origin);
+          } catch (e) { /* peer gone */ }
+        }
+      }
+    };
+    sayHello();
+    this.helloTimer = setInterval(sayHello, NB_HELLO_INTERVAL_MS);
+  }
+
+  stopHello() {
+    if (this.helloTimer) clearInterval(this.helloTimer);
+    this.helloTimer = null;
+  }
+
+  onMessage(e) {
+    if (!this.origins.includes(e.origin)) return;
+    const msg = e.data;
+    if (!msg || typeof msg !== 'object' || msg.nb !== NB_PROTOCOL) return;
+    if (this.peer && e.source !== this.peer) return;
+
+    switch (msg.type) {
+      case 'hello-ack':
+        if (!this.findPeers().includes(e.source)) return;
+        this.peer = e.source;
+        this.peerOrigin = e.origin;
+        this.info = msg;
+        this.statusAt = Date.now();
+        this.stopHello();
+        if (this.handshake) {
+          clearTimeout(this.connectTimer);
+          this.handshake.resolve();
+          this.handshake = null;
+        }
+        break;
+      case 'status':
+        if (!this.peer) return;
+        this.status = msg;
+        this.statusAt = Date.now();
+        break;
+      case 'rx':
+        if (!this.peer) return;
+        if (this.rxCallback && msg.pcm instanceof Float32Array) {
+          this.rxCallback(msg.pcm, msg.t0, this.info?.rxFs || 12000);
+        }
+        break;
+      case 'tx-done':
+        if (!this.peer || !this.pendingTx) return;
+        {
+          const { resolve, reject } = this.pendingTx;
+          this.pendingTx = null;
+          if (msg.ok) resolve({ lateMs: msg.lateMs || 0 });
+          else reject(new Error(msg.why || 'transmission refused'));
+        }
+        break;
+      case 'error':
+        if (!this.peer) return;
+        console.warn('[NB page]', msg.why);
+        break;
+    }
+  }
+
+  send(msg, transfer) {
+    if (!this.peer || !this.peerOrigin) throw new Error('NB page not connected');
+    this.peer.postMessage({ nb: NB_PROTOCOL, ...msg }, this.peerOrigin, transfer);
+  }
+
+  async setFrequency(freqHz) {
+    if (!this.peer) return;
+    this.send({ type: 'tune', hz: freqHz });
+  }
+
+  async getFrequency() {
+    if (!this.status || Date.now() - this.statusAt > NB_STATUS_STALE_MS) return 0;
+    return this.status.dialHz || 0;
+  }
+
+  async setTx(isTxActive, userAudioFreq = 1500) {
+    if (isTxActive) return userAudioFreq;
+    if (this.peer) this.send({ type: 'stop' });
+    return null;
+  }
+
+  /**
+   * Sends one FT8 / FT4 transmission to the NB page.
+   * @param {Float32Array} pcm - real audio at `fs`
+   * @param {number} fs - sample rate (50000, the C3's rate)
+   * @param {{startAt: number, audioFreq: number}} opts - startAt = epoch ms of the first sample
+   * @returns {Promise<{lateMs: number}>} resolved by tx-done ok, rejected with its `why`
+   */
+  transmit(pcm, fs, { startAt, audioFreq }) {
+    if (this.pendingTx) {
+      this.pendingTx.reject(new Error('superseded by a new transmission'));
+      this.pendingTx = null;
+    }
+    // Transfer a buffer that holds exactly these samples.
+    const own = pcm.byteOffset === 0 && pcm.byteLength === pcm.buffer.byteLength ? pcm : pcm.slice();
+    return new Promise((resolve, reject) => {
+      this.pendingTx = { resolve, reject };
+      try {
+        this.send({ type: 'tx', pcm: own, fs, startAt, audioFreq }, [own.buffer]);
+      } catch (e) {
+        this.pendingTx = null;
+        reject(e);
+      }
+    });
+  }
+
+  /** @param {(pcm: Float32Array, t0: number, fs: number) => void} cb */
+  onRxAudio(cb) {
+    this.rxCallback = cb;
+  }
+
+  async disconnect() {
+    this.stopHello();
+    if (this.connectTimer) clearTimeout(this.connectTimer);
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.watchdogTimer = null;
+    if (this.handshake) {
+      this.handshake.reject(new Error('disconnected'));
+      this.handshake = null;
+    }
+    if (this.pendingTx) {
+      this.pendingTx.reject(new Error('disconnected'));
+      this.pendingTx = null;
+    }
+    if (this.win) this.win.removeEventListener('message', this.onMessage);
+    this.rxCallback = null;
+    this.peer = null;
+    this.peerOrigin = null;
+  }
+}
+
+// ---------------------------------------------------------
 // Master Controller API
 // ---------------------------------------------------------
 export default class CatManager {
   /**
    * @param {Object} config 
-   * @param {string} config.mode - 'manual', 'kenwood', 'qdx', or 'icom'
+   * @param {string} config.mode - 'manual', 'kenwood', 'qdx', 'icom', 'nb-page', ...
    * @param {number} config.icomAddress - Hex address for the target ICOM radio (e.g. 0x94)
    */
   constructor(config = {}) {
@@ -1307,10 +1539,21 @@ export default class CatManager {
       case 'icom-ws':
         this.driver = new IcomDriver(icomAddress, baudRate || 115200);
         break;
+      case 'nb-page':
+        this.driver = new NbPageDriver();
+        break;
       case 'manual':
       default:
         this.driver = new ManualDriver();
         break;
+    }
+
+    // Drivers that carry the audio themselves (NB page) expose these; App checks for them.
+    if (typeof this.driver.transmit === 'function') {
+      this.transmit = (pcm, fs, opts) => this.driver.transmit(pcm, fs, opts);
+    }
+    if (typeof this.driver.onRxAudio === 'function') {
+      this.onRxAudio = (cb) => this.driver.onRxAudio(cb);
     }
   }
 

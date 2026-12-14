@@ -17,6 +17,19 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    date: '2026-12-14',
+    title: 'QO-100 with the ESP32 NB page',
+    features: [
+      'New CAT mode “NB page (ESP32 13 cm / QO-100)”: FT8web uses the NB page of the ESP32-13cm-NB project as its radio — receive audio, tuning and transmission all go through the page. Experimental, not yet tested on air.',
+      'QO-100 band preset (downlink dial 10489.540 MHz, FT8 and FT4); QSOs are logged as satellite contacts with uplink and downlink frequencies.',
+      'Full duplex: the waterfall keeps running while transmitting, and your own signal heard back through the satellite is shown greyed as ECHO with its SNR and DT.',
+      'The frequency field now accepts up to 11000 MHz.',
+    ],
+    fixes: [
+      'QSOs on 2 m, 70 cm and 23 cm (and now 13 cm, 6 cm and 3 cm) are logged with their band instead of an empty one; older ones get it filled in, so they count as worked again.',
+    ],
+  },
+  {
     date: '2026-08-04',
     title: 'Compound callsign support',
     features: [

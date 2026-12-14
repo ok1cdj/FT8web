@@ -38,6 +38,12 @@ export class CloudLogService {
     processField("rst_sent", qso.rst_sent);
     processField("gridsquare", qso.gridsquare);
     if (qso.tx_pwr) processField("tx_pwr", qso.tx_pwr);
+    processField("prop_mode", qso.prop_mode);
+    processField("sat_name", qso.sat_name);
+    processField("band_rx", qso.band_rx);
+    if (qso.freq_rx) {
+      processField("freq_rx", Number(qso.freq_rx).toFixed(6).replace(/\.?0+$/, ""));
+    }
 
     row += "<eor>";
     return row;

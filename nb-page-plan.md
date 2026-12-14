@@ -1,6 +1,7 @@
 # NB page bridge (QO-100 with ESP32) — design note
 
-Status: plan, not implemented. Work on branch `devel` (Vercel preview); `main` only when tested on air.
+Status: FT8web side implemented on `devel` (Vercel preview), not yet tested on air; `main` only when tested on air.
+The NB page side (below) is separate work in the NB repo.
 
 ## Goal
 

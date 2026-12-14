@@ -36,6 +36,7 @@ self.onmessage = (e: MessageEvent) => {
             time: nowString,
             snr: Math.round(r.snr),
             freq: Math.round(r.freq),
+            dt: Math.round(r.dt * 10) / 10,
             message: r.msg
         }));
         self.postMessage({ type: 'DECODED', payload: formatted, durationMs, count: results.length });

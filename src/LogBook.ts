@@ -14,6 +14,11 @@ export interface QSO {
     synced?: boolean;
     dxcc?: number;
     tx_pwr?: number;
+    // Satellite QSOs (QO-100): band / freq are the uplink, band_rx / freq_rx the downlink
+    prop_mode?: string;
+    sat_name?: string;
+    band_rx?: string;
+    freq_rx?: number;
 }
 
 export class LogBook {
@@ -127,6 +132,10 @@ export class LogBook {
             processField("gridsquare", qso.gridsquare);
             if (qso.dxcc) processField("dxcc", qso.dxcc);
             if (qso.tx_pwr) processField("tx_pwr", qso.tx_pwr);
+            processField("prop_mode", qso.prop_mode);
+            processField("sat_name", qso.sat_name);
+            processField("band_rx", qso.band_rx);
+            processField("freq_rx", qso.freq_rx);
 
             row += "<eor>\n";
             adif += row;
